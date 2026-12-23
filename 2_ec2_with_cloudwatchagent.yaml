@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Private EC2 Instance with CloudWatch Agent and PrivateLink Endpoints for Isolated VPC Lab
+
+Parameters:
+  VPCStackName:
+    Type: String
+    Description: Exact name of the base VPC CloudFormation stack (used to import VPC and Subnet IDs)
+    Default: A4L-PRIVATEVPC
+
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64'
+    Description: Automatically fetches the latest Amazon Linux 2023 AMI ID via SSM Parameter Store
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. IAM Role & Instance Profile (CloudWatch, X-Ray, SSM, and CodeDeploy)
+  # ---------------------------------------------------------------------------
+  EC2InstanceProfileRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: CodeDeployS3ReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadCodeDeploySampleBucketObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource:
+                  - !Sub "arn:aws:s3:::aws-codedeploy-${AWS::Region}/latest/*"
+                  - !Sub "arn:aws:s3:::aws-codedeploy-${AWS::Region}/samples/latest/SampleApp_Linux.zip"
+              - Sid: ListCodeDeploySampleBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::aws-codedeploy-${AWS::Region}"
+        - PolicyName: CodeDeployCommandsSecureAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowCodeDeployCommandsSecure
+                Effect: Allow
+                Action:
+                  - codedeploy-commands-secure:GetDeploymentSpecification
+                  - codedeploy-commands-secure:PollHostCommand
+                  - codedeploy-commands-secure:PutHostCommandAcknowledgement
+                  - codedeploy-commands-secure:PutHostCommandComplete
+                Resource: "*"
+      Tags:
+        - Key: Name
+          Value: a4l-ec2-instance-profile-role
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2InstanceProfileRole
+
+  # ---------------------------------------------------------------------------
+  # 2. Security Groups (EC2 Instance & VPC Interface Endpoints)
+  # ---------------------------------------------------------------------------
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for private CloudWatch lab EC2 instance
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      SecurityGroupEgress:
+        - Description: Allow all outbound traffic within the VPC (for VPC Endpoints)
+          IpProtocol: -1
+          CidrIp: 10.17.0.0/16
+        - Description: Allow outbound HTTPS to S3 Gateway Endpoint
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationPrefixListId: pl-63a5400a
+      Tags:
+        - Key: Name
+          Value: cw-lab-ec2-sg
+
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTPS (443) from the private EC2 instance to VPC Interface Endpoints
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      SecurityGroupIngress:
+        - Description: Allow HTTPS from EC2 Security Group
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: cw-lab-vpce-sg
+
+  # ---------------------------------------------------------------------------
+  # 3. VPC Endpoints (Required for package installation, SSM, and CloudWatch)
+  # ---------------------------------------------------------------------------
+  # S3 Gateway Endpoint: Allows dnf to download amazon-cloudwatch-agent from regional S3 repos
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-rt-privatea"
+
+  # CloudWatch Logs & Monitoring Interface Endpoints
+  CloudWatchLogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  CloudWatchMonitoringEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.monitoring"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  XRayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.xray"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  # SSM Session Manager Interface Endpoints (for shell access without SSH/Bastion)
+  SSMEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  SSMMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  EC2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  # CodeDeploy Interface Endpoints (for private deployments without Internet/NAT)
+  CodeDeployEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.codedeploy"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  CodeDeployCommandsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1"
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.codedeploy-commands-secure"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+
+  # ---------------------------------------------------------------------------
+  # 4. Private EC2 Instance in SubnetAPPA
+  # ---------------------------------------------------------------------------
+  PrivateLabEC2Instance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - S3GatewayEndpoint
+      - CloudWatchLogsEndpoint
+      - CloudWatchMonitoringEndpoint
+      - XRayEndpoint
+      - SSMEndpoint
+      - SSMMessagesEndpoint
+      - EC2MessagesEndpoint
+      - CodeDeployEndpoint
+      - CodeDeployCommandsEndpoint
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      SubnetId:
+        Fn::ImportValue: !Sub "${VPCStackName}-a4l-vpc1-subnet-appa"
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -xe
+          # Install CloudWatch Agent from regional S3 repo via S3 Gateway Endpoint
+          echo "ip_resolve=4" >> /etc/dnf/dnf.conf
+          dnf install -y amazon-cloudwatch-agent
+
+          # Create a starter config collecting memory/disk metrics + X-Ray traces
+          cat << 'EOF' > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+          {
+            "agent": {
+              "metrics_collection_interval": 60,
+              "run_as_user": "root"
+            },
+            "metrics": {
+              "namespace": "A4L/PrivateEC2Lab",
+              "metrics_collected": {
+                "mem": {
+                  "measurement": ["mem_used_percent"]
+                },
+                "disk": {
+                  "measurement": ["used_percent"],
+                  "resources": ["/"]
+                }
+              }
+            },
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    {
+                      "file_path": "/var/log/my-app.log",
+                      "log_group_name": "/a4l/private-ec2/my-app",
+                      "log_stream_name": "{instance_id}"
+                    }
+                  ]
+                }
+              }
+            },
+            "traces": {
+              "traces_collected": {
+                "xray": {}
+              }
+            }
+          }
+          EOF
+
+          # Start the CloudWatch Agent
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+            -a fetch-config -m ec2 -s \
+            -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+          # Install prerequisites and the CodeDeploy Agent via S3 Gateway Endpoint
+          dnf install -y ruby wget
+          cd /home/ec2-user
+          wget https://aws-codedeploy-${AWS::Region}.s3.${AWS::Region}.amazonaws.com/latest/install
+          chmod +x ./install
+          ./install auto
+          echo ":enable_auth_policy: true" | sudo tee -a /etc/codedeploy-agent/conf/codedeployagent.yml
+          systemctl enable --now codedeploy-agent
+          systemctl restart codedeploy-agent
+
+      Tags:
+        - Key: Name
+          Value: a4l-private-cw-lab-ec2
+
+Outputs:
+  InstanceId:
+    Description: Private EC2 Instance ID (Connect via Systems Manager Session Manager)
+    Value: !Ref PrivateLabEC2Instance
+  EC2SecurityGroupId:
+    Description: Security Group ID created for the EC2 instance
+    Value: !Ref EC2SecurityGroup
+  EC2RoleArn:
+    Description: IAM Role ARN attached to the EC2 instance
+    Value: !GetAtt EC2InstanceProfileRole.Arn
+  VPCEndpointSecurityGroupId:
+    Description: Allow HTTPS (443) from the private EC2 instance to VPC Interface Endpoints 
+    Value: !Ref VPCEndpointSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-vpce-sg-id"

@@ -1,0 +1,62 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Decoupled CodeDeploy Application, Deployment Group, and S3 Artifact Bucket
+
+Parameters:
+  TargetInstanceTagKey:
+    Type: String
+    Default: Name
+  TargetInstanceTagValue:
+    Type: String
+    Default: a4l-private-cw-lab-ec2
+
+Resources:
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRole
+
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: a4l-intranet-demo-app
+      ComputePlatform: Server
+
+  CodeDeployDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: a4l-private-ec2-dg
+      ServiceRoleArn: !GetAtt CodeDeployServiceRole.Arn
+      DeploymentStyle:
+        DeploymentType: IN_PLACE
+        DeploymentOption: WITHOUT_TRAFFIC_CONTROL
+      Ec2TagFilters:
+        - Key: !Ref TargetInstanceTagKey
+          Value: !Ref TargetInstanceTagValue
+          Type: KEY_AND_VALUE
+      Deployment:
+        Description: Initial deployment of AWS CodeDeploy SampleApp_Linux
+        IgnoreApplicationStopFailures: true
+        Revision:
+          RevisionType: S3
+          S3Location:
+            Bucket: !Sub "aws-codedeploy-${AWS::Region}"
+            Key: samples/latest/SampleApp_Linux.zip
+            BundleType: zip
+
+Outputs:
+  ApplicationName:
+    Value: !Ref CodeDeployApplication
+  DeploymentGroupName:
+    Value: !Ref CodeDeployDeploymentGroup
+  SampleAppS3Uri:
+    Description: S3 URI of the deployed AWS sample application
+    Value: !Sub "s3://aws-codedeploy-${AWS::Region}/samples/latest/SampleApp_Linux.zip"
